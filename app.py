@@ -44,7 +44,6 @@ with st.sidebar:
     ca_file = st.text_input("CA file (optional)", settings.get("ca_file", ""))
     output_dir = st.text_input("Output folder", settings.get("output", "payloads"))
     limit = st.number_input("Max messages", 1, 10000, po_explorer.DEFAULT_LIMIT)
-    load = st.button("Load ICO list")
 
 
 def make_client():
@@ -57,19 +56,27 @@ def make_client():
     return po.Monitoring(endpoint, username, password, ca_file or None)
 
 
-if load:
+conn_key = (url, username, password, ca_file)
+if url.startswith("https://") and username and password and state.get("conn_key") != conn_key:
+    # Load automatically once the connection details are complete or change.
+    state["conn_key"] = conn_key
+    state["flows"], state["flows_error"] = [], None
     client = make_client()
     if client:
         try:
-            flows = client.list_integration_flows()
+            with st.spinner("Loading ICO list..."):
+                flows = client.list_integration_flows()
             state["flows"] = sorted({(n, i) for n, i in flows if n and i})
             save_settings({"url": url, "username": username, "ca_file": ca_file, "output": output_dir})
         except (po.DownloadError, OSError, ValueError) as exc:
-            st.error(f"Could not load ICO list: {exc}")
+            state["flows_error"] = f"Could not load ICO list: {exc}"
 
+if state.get("flows_error"):
+    st.error(state["flows_error"])
 flows = state.get("flows", [])
 if not flows:
-    st.info("Enter connection details in the sidebar and click **Load ICO list**.")
+    st.info("Enter the URL, username and password in the sidebar (press Enter after the password) "
+            "to load the ICO list.")
     st.stop()
 
 names = [n for n, _ in flows]
