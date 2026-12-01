@@ -20,7 +20,7 @@
 *& literal search -> save only matching payloads. Blank text = save all.
 *& Payload contents and passwords are never logged or shown in messages.
 *&---------------------------------------------------------------------*
-REPORT zpo_message_explorer.
+REPORT zrh_pa_log_poq.
 
 CONSTANTS:
   gc_destination TYPE rfcdest VALUE 'POQ_DOWNLOAD',
@@ -130,9 +130,9 @@ INTERFACE lif_po_gateway.
     RETURNING VALUE(messages) TYPE ty_messages
     RAISING   lcx_po.
   METHODS get_payload
-    IMPORTING iv_key          TYPE string
-              iv_version      TYPE string
-    RETURNING VALUE(payload)  TYPE xstring
+    IMPORTING iv_key         TYPE string
+              iv_version     TYPE string
+    RETURNING VALUE(payload) TYPE xstring
     RAISING   lcx_po.
 ENDINTERFACE.
 
@@ -186,7 +186,7 @@ CLASS lcl_xml IMPLEMENTATION.
                                               istream        = lo_stream
                                               document       = document ).
     IF lo_parser->parse( ) <> 0.
-      RAISE EXCEPTION NEW lcx_po( `Response is not valid XML. Check the endpoint and destination.` ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = `Response is not valid XML. Check the endpoint and destination.`.
     ENDIF.
   ENDMETHOD.
 
@@ -313,12 +313,12 @@ ENDCLASS.
 CLASS lcl_payload_parser IMPLEMENTATION.
   METHOD parse.
     IF raw IS INITIAL.
-      RAISE EXCEPTION NEW lcx_po( `PO returned an empty payload.` ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = `PO returned an empty payload.`.
     ENDIF.
 
     IF is_xml( raw ) = abap_true.
       IF is_xi_control( raw ) = abap_true.
-        RAISE EXCEPTION NEW lcx_po( `Received an XI control envelope without its business payload.` ).
+        RAISE EXCEPTION TYPE lcx_po EXPORTING text = `Received an XI control envelope without its business payload.`.
       ENDIF.
       APPEND raw TO parts.
       RETURN.
@@ -327,20 +327,39 @@ CLASS lcl_payload_parser IMPLEMENTATION.
     " MIME: bytes are mapped 1:1 to characters (ISO-8859-1) and mapped back later
     DATA(lv_text) = to_latin1( raw ).
     SHIFT lv_text LEFT DELETING LEADING cl_abap_char_utilities=>cr_lf.
-    IF lv_text NP '--*'.
-      RAISE EXCEPTION NEW lcx_po( `Payload is neither XML nor a recognized MIME multipart message.` ).
+
+    DATA lv_boundary TYPE string.
+    IF lv_text CP '--*'.
+      " body only: the first line is the delimiter
+      SPLIT lv_text AT cl_abap_char_utilities=>newline INTO DATA(lv_first) DATA(lv_rest).
+      lv_boundary = replace( val   = substring( val = lv_first off = 2 )
+                             regex = '\s+$'
+                             with  = '' ).
+    ELSE.
+      " MIME headers first: the boundary is a parameter of the Content-Type header
+      DATA(lv_head_end) = find( val = lv_text sub = |\r\n\r\n| ).
+      IF lv_head_end = -1.
+        lv_head_end = find( val = lv_text sub = |\n\n| ).
+      ENDIF.
+      IF lv_head_end = -1.
+        lv_head_end = nmin( val1 = strlen( lv_text ) val2 = 2000 ).
+      ENDIF.
+      DATA(lv_headers) = substring( val = lv_text len = lv_head_end ).
+      FIND REGEX 'boundary\s*=\s*"?([^";\r\n]+)' IN lv_headers
+           IGNORING CASE SUBMATCHES lv_boundary.
+      IF sy-subrc <> 0.
+        "RAISE EXCEPTION NEW lcx_po( `Payload is neither XML nor a recognized MIME multipart message.` ).
+      ENDIF.
+      lv_boundary = replace( val = lv_boundary regex = '\s+$' with = '' ).
     ENDIF.
 
-    SPLIT lv_text AT cl_abap_char_utilities=>newline INTO DATA(lv_first) DATA(lv_rest).
-    DATA(lv_boundary) = replace( val   = substring( val = lv_first off = 2 )
-                                 regex = '\s+$'
-                                 with  = '' ).
-    IF matches( val = lv_boundary regex = `[A-Za-z0-9'()+_,./:=? -]{1,70}` ) = abap_false.
-      RAISE EXCEPTION NEW lcx_po( `Unrecognized MIME boundary in payload.` ).
+    FIND REGEX `^[A-Za-z0-9'()+_,./:=? -]{1,70}$` IN lv_boundary.
+    IF sy-subrc <> 0.
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = `Unrecognized MIME boundary in payload.`.
     ENDIF.
     DATA(lv_delimiter) = |--{ lv_boundary }|.
     IF find( val = lv_text sub = |{ lv_delimiter }--| ) = -1.
-      RAISE EXCEPTION NEW lcx_po( `Malformed or truncated MIME message; XML was not exported.` ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = `Malformed or truncated MIME message; XML was not exported.`.
     ENDIF.
 
     DATA lt_chunks TYPE string_table.
@@ -361,7 +380,7 @@ CLASS lcl_payload_parser IMPLEMENTATION.
     ENDLOOP.
 
     IF parts IS INITIAL.
-      RAISE EXCEPTION NEW lcx_po( `No business XML parts found; the version may contain JSON/binary data.` ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = `No business XML parts found; the version may contain JSON/binary data.`.
     ENDIF.
   ENDMETHOD.
 
@@ -389,7 +408,7 @@ CLASS lcl_payload_parser IMPLEMENTATION.
         lv_skip = 2.
       ENDIF.
       IF lv_pos = -1.
-        RAISE EXCEPTION NEW lcx_po( `Malformed MIME part; XML was not exported.` ).
+        RAISE EXCEPTION TYPE lcx_po EXPORTING text = `Malformed MIME part; XML was not exported.`.
       ENDIF.
       lv_headers = to_lower( substring( val = lv_chunk len = lv_pos ) ).
       lv_body = substring( val = lv_chunk off = lv_pos + lv_skip ).
@@ -416,16 +435,16 @@ CLASS lcl_payload_parser IMPLEMENTATION.
         TRY.
             content = cl_http_utility=>decode_x_base64( lv_body ).
           CATCH cx_root.
-            RAISE EXCEPTION NEW lcx_po( `Invalid MIME transfer encoding; version was not exported.` ).
+            RAISE EXCEPTION TYPE lcx_po EXPORTING text = `Invalid MIME transfer encoding; version was not exported.`.
         ENDTRY.
       WHEN '' OR '7bit' OR '8bit' OR 'binary'.
         content = from_latin1( lv_body ).
       WHEN OTHERS.
-        RAISE EXCEPTION NEW lcx_po( |Unsupported MIME transfer encoding { lv_encoding }.| ).
+        RAISE EXCEPTION TYPE lcx_po EXPORTING text = |Unsupported MIME transfer encoding { lv_encoding }.|.
     ENDCASE.
 
     IF is_xml( content ) = abap_false AND ( lv_type CP '*/xml' OR lv_type CP '*+xml' ).
-      RAISE EXCEPTION NEW lcx_po( `A MIME XML part is malformed; version was not exported.` ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = `A MIME XML part is malformed; version was not exported.`.
     ENDIF.
   ENDMETHOD.
 
@@ -443,9 +462,10 @@ CLASS lcl_payload_parser IMPLEMENTATION.
   METHOD is_xi_control.
     TRY.
         DATA(lo_root) = lcl_xml=>parse( content )->get_root_element( ).
+
         result = xsdbool( lo_root IS BOUND
                       AND lo_root->get_name( ) = 'Envelope'
-                      AND lo_root->get_namespace( ) = lcl_xml=>c_soap
+                      AND lo_root->get_namespace_uri( ) = lcl_xml=>c_soap
                       AND lo_root->find_from_name_ns( name = 'Manifest' uri = lcl_xml=>c_xi ) IS BOUND ).
       CATCH lcx_po.
         result = abap_false.
@@ -490,20 +510,31 @@ CLASS lcl_po_client IMPLEMENTATION.
       IMPORTING client      = lo_http
       EXCEPTIONS OTHERS     = 1 ).
     IF sy-subrc <> 0.
-      RAISE EXCEPTION NEW lcx_po( |Cannot create HTTP client for destination { gc_destination } (check SM59).| ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = |Cannot create HTTP client for destination { gc_destination } (check SM59).|.
     ENDIF.
 
     cl_http_utility=>set_request_uri( request = lo_http->request uri = gc_path ).
     lo_http->request->set_method( if_http_request=>co_request_method_post ).
-    lo_http->request->set_header_field( name = 'Content-Type' value = 'text/xml; charset=utf-8' ).
+    lo_http->request->set_header_field( name = 'Content-Type' value = 'text/xml' ).
+    lo_http->request->set_header_field( name = 'Accept-Charset' value = 'utf-8' ).
     lo_http->request->set_header_field( name = 'SOAPAction' value = '""' ).
+    IF iv_operation EQ 'getIntegrationFlows'.
+      DATA(lv_envelope) =
+        |<soap:Envelope xmlns:soap="{ lcl_xml=>c_soap }" xmlns:m="{ lcl_xml=>c_op }">| &&
+        |<soap:Body><m:{ iv_operation }>{ iv_body }</m:{ iv_operation }></soap:Body></soap:Envelope>|.
+    ELSEIF iv_operation EQ 'getMessageList'.
+      lv_envelope =
+      |<soapenv:Envelope xmlns:soapenv="{ lcl_xml=>c_soap }" xmlns:vi="{ lcl_xml=>c_op }" xmlns:ws="{ lcl_xml=>c_data }" xmlns:jl="{ lcl_xml=>c_java }">| &&
+      |<soapenv:Body><vi:{ iv_operation }>{ iv_body }</vi:{ iv_operation }></soapenv:Body></soapenv:Envelope>|.
+    ELSEIF iv_operation EQ 'getLoggedMessageBytes'.
+      lv_envelope =
+      |<soapenv:Envelope xmlns:soapenv="{ lcl_xml=>c_soap }" xmlns:vi="{ lcl_xml=>c_op }">| &&
+      |<soapenv:Body><vi:{ iv_operation }>{ iv_body }</vi:{ iv_operation }></soapenv:Body></soapenv:Envelope>|.
+    ENDIF.
 
-    DATA(lv_envelope) =
-      |<soapenv:Envelope xmlns:soapenv="{ lcl_xml=>c_soap }" xmlns:op="{ lcl_xml=>c_op }" | &&
-      |xmlns:d="{ lcl_xml=>c_data }" xmlns:j="{ lcl_xml=>c_java }">| &&
-      |<soapenv:Body><op:{ iv_operation }>{ iv_body }</op:{ iv_operation }></soapenv:Body></soapenv:Envelope>|.
+
+
     lo_http->request->set_data( cl_abap_codepage=>convert_to( lv_envelope ) ).
-
     lo_http->send( EXCEPTIONS OTHERS = 1 ).
     IF sy-subrc = 0.
       lo_http->receive( EXCEPTIONS OTHERS = 1 ).
@@ -511,7 +542,7 @@ CLASS lcl_po_client IMPLEMENTATION.
     IF sy-subrc <> 0.
       lo_http->get_last_error( IMPORTING message = lv_error ).
       lo_http->close( EXCEPTIONS OTHERS = 0 ).
-      RAISE EXCEPTION NEW lcx_po( |{ iv_operation }: connection error: { lv_error }| ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = |{ iv_operation }: connection error: { lv_error }|.
     ENDIF.
 
     lo_http->response->get_status( IMPORTING code = lv_code ).
@@ -519,8 +550,7 @@ CLASS lcl_po_client IMPLEMENTATION.
     lo_http->close( EXCEPTIONS OTHERS = 0 ).
 
     IF lv_code = 401 OR lv_code = 403.
-      RAISE EXCEPTION NEW lcx_po(
-        |HTTP { lv_code }: check the credentials of destination { gc_destination } and the SOAP/payload-display permissions.| ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = |HTTP { lv_code }: check the credentials of destination { gc_destination } and the SOAP/payload-display permissions.|.
     ENDIF.
 
     DATA(lo_doc) = lcl_xml=>parse( lv_response ).
@@ -528,25 +558,25 @@ CLASS lcl_po_client IMPLEMENTATION.
     IF lo_fault IS BOUND.
       DATA(lo_text) = lo_fault->find_from_name( name = 'faultstring' ).
       DATA(lv_fault) = COND string( WHEN lo_text IS BOUND THEN lo_text->get_value( ) ).
-      RAISE EXCEPTION NEW lcx_po( |{ iv_operation }: SOAP fault: { lv_fault }| ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = |{ iv_operation }: SOAP fault: { lv_fault }|.
     ENDIF.
     IF lv_code <> 200.
-      RAISE EXCEPTION NEW lcx_po( |{ iv_operation }: HTTP { lv_code }.| ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = |{ iv_operation }: HTTP { lv_code }.|.
     ENDIF.
 
     result = lo_doc->find_from_name_ns( name = 'Response' uri = lcl_xml=>c_op ).
     IF result IS NOT BOUND.
-      RAISE EXCEPTION NEW lcx_po( |{ iv_operation }: empty or unexpected SOAP response.| ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = |{ iv_operation }: empty or unexpected SOAP response.|.
     ENDIF.
     DATA(lv_nil) = result->get_attribute_ns( name = 'nil' uri = lcl_xml=>c_xsi ).
     IF lv_nil = 'true' OR lv_nil = '1'.
-      RAISE EXCEPTION NEW lcx_po( |{ iv_operation }: empty or unexpected SOAP response.| ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = |{ iv_operation }: empty or unexpected SOAP response.|.
     ENDIF.
   ENDMETHOD.
 
   METHOD lif_po_gateway~get_flows.
     DATA(lo_result) = call( iv_operation = `getIntegrationFlows`
-                            iv_body      = `<op:language>en</op:language>` ).
+                            iv_body      = `<m:language>en</m:language>` ).
     DATA(lo_flows) = lo_result->get_elements_by_tag_name_ns( name = 'IntegrationFlow' uri = lcl_xml=>c_data ).
     DATA(lo_iterator) = lo_flows->create_iterator( ).
     DATA(lo_node) = lo_iterator->get_next( ).
@@ -561,23 +591,22 @@ CLASS lcl_po_client IMPLEMENTATION.
   METHOD lif_po_gateway~get_messages.
     " AdapterFilter is an ordered XSD sequence including required scalars
     DATA(lv_body) =
-      |<op:filter>| &&
-      |<d:archive>false</d:archive><d:dateType>0</d:dateType>| &&
-      |<d:fromTime>{ iv_from }</d:fromTime>| &&
-      |<d:nodeId>0</d:nodeId><d:onlyFaultyMessages>false</d:onlyFaultyMessages>| &&
-      |<d:retries>0</d:retries><d:retryInterval>0</d:retryInterval><d:timesFailed>0</d:timesFailed>| &&
-      |<d:toTime>{ iv_to }</d:toTime><d:wasEdited>false</d:wasEdited>| &&
-      |<d:scenarioIDs><j:String>{ lcl_xml=>xml_escape( iv_ico_id ) }</j:String></d:scenarioIDs>| &&
-      |<d:returnLogLocations>true</d:returnLogLocations>| &&
-      |<d:onlyLogLocationsWithPayload>true</d:onlyLogLocationsWithPayload>| &&
-      |</op:filter><op:maxMessages>{ iv_max }</op:maxMessages>|.
+      |<vi:filter>| &&
+      |<ws:archive>false</ws:archive><ws:dateType>0</ws:dateType>| &&
+      |<ws:fromTime>{ iv_from }</ws:fromTime>| &&
+      |<ws:nodeId>0</ws:nodeId><ws:onlyFaultyMessages>false</ws:onlyFaultyMessages>| &&
+      |<ws:retries>0</ws:retries><ws:retryInterval>0</ws:retryInterval><ws:timesFailed>0</ws:timesFailed>| &&
+      |<ws:toTime>{ iv_to }</ws:toTime><ws:wasEdited>false</ws:wasEdited>| &&
+      |<ws:scenarioIDs><jl:String>{ lcl_xml=>xml_escape( iv_ico_id ) }</jl:String></ws:scenarioIDs>| &&
+      |<ws:returnLogLocations>true</ws:returnLogLocations>| &&
+      |<ws:onlyLogLocationsWithPayload>true</ws:onlyLogLocationsWithPayload>| &&
+      |</vi:filter><vi:maxMessages>{ iv_max }</vi:maxMessages>|.
     DATA(lo_result) = call( iv_operation = `getMessageList` iv_body = lv_body ).
 
     LOOP AT VALUE string_table( ( `warning` ) ( `displayPermissionWarning` ) ) INTO DATA(lv_flag).
       DATA(lv_value) = lcl_xml=>child_text( parent = lo_result name = lv_flag ).
       IF lv_value = 'true' OR lv_value = '1'.
-        RAISE EXCEPTION NEW lcx_po(
-          |PO returned { lv_flag }; results may be incomplete. Check permissions and narrow the time range.| ).
+        RAISE EXCEPTION TYPE lcx_po EXPORTING text = |PO returned { lv_flag }; results may be incomplete. Check permissions and narrow the time range.|.
       ENDIF.
     ENDLOOP.
 
@@ -590,22 +619,21 @@ CLASS lcl_po_client IMPLEMENTATION.
     ENDIF.
 
     IF lcl_xml=>child( parent = lo_result name = 'number' ) IS NOT BOUND.
-      RAISE EXCEPTION NEW lcx_po( `Search response has no result count.` ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = `Search response has no result count.`.
     ENDIF.
     DATA lv_number TYPE i.
     DATA(lv_number_text) = condense( lcl_xml=>child_text( parent = lo_result name = 'number' ) ).
     TRY.
         lv_number = lv_number_text.
       CATCH cx_sy_conversion_error.
-        RAISE EXCEPTION NEW lcx_po( `Search response has an invalid result count.` ).
+        RAISE EXCEPTION TYPE lcx_po EXPORTING text = `Search response has an invalid result count.`.
     ENDTRY.
 
     IF lv_number >= iv_max OR lv_count >= iv_max.
-      RAISE EXCEPTION NEW lcx_po(
-        |Search reached the { iv_max }-message limit. Narrow the time range or increase the limit; nothing has been downloaded.| ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = |Search reached the { iv_max }-message limit. Narrow the time range or increase the limit; nothing has been downloaded.|.
     ENDIF.
     IF lv_number <> lv_count.
-      RAISE EXCEPTION NEW lcx_po( `Search count differs from returned messages; export would be incomplete.` ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = `Search count differs from returned messages; export would be incomplete.`.
     ENDIF.
     IF lv_count = 0.
       RETURN.
@@ -639,19 +667,19 @@ CLASS lcl_po_client IMPLEMENTATION.
 
   METHOD lif_po_gateway~get_payload.
     DATA(lv_body) =
-      |<op:messageKey>{ lcl_xml=>xml_escape( iv_key ) }</op:messageKey>| &&
-      |<op:version>{ lcl_xml=>xml_escape( iv_version ) }</op:version>| &&
-      |<op:archive>false</op:archive>|.
+      |<vi:messageKey>{ lcl_xml=>xml_escape( iv_key ) }</vi:messageKey>| &&
+      |<vi:version>{ lcl_xml=>xml_escape( iv_version ) }</vi:version>| &&
+      |<vi:archive>false</vi:archive>|.
     DATA(lo_result) = call( iv_operation = `getLoggedMessageBytes` iv_body = lv_body ).
     DATA(lv_base64) = lo_result->get_value( ).
     REPLACE ALL OCCURRENCES OF REGEX '\s' IN lv_base64 WITH ''.
     TRY.
         payload = cl_http_utility=>decode_x_base64( lv_base64 ).
       CATCH cx_root.
-        RAISE EXCEPTION NEW lcx_po( `Payload response contains invalid base64.` ).
+        RAISE EXCEPTION TYPE lcx_po EXPORTING text = `Payload response contains invalid base64.`.
     ENDTRY.
     IF payload IS INITIAL.
-      RAISE EXCEPTION NEW lcx_po( `PO returned an empty payload.` ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = `PO returned an empty payload.`.
     ENDIF.
   ENDMETHOD.
 ENDCLASS.
@@ -690,7 +718,7 @@ CLASS lcl_frontend_sink IMPLEMENTATION.
       RECEIVING result = lv_exists
       EXCEPTIONS OTHERS = 1 ).
     IF sy-subrc <> 0.
-      RAISE EXCEPTION NEW lcx_po( `Cannot check the output folder (is SAP GUI available?).` ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = `Cannot check the output folder (is SAP GUI available?).`.
     ENDIF.
     result = lv_exists.
   ENDMETHOD.
@@ -704,7 +732,7 @@ CLASS lcl_frontend_sink IMPLEMENTATION.
       CHANGING  data_tab     = lt_data
       EXCEPTIONS OTHERS      = 1 ).
     IF sy-subrc <> 0.
-      RAISE EXCEPTION NEW lcx_po( |Could not write file { file_name }.| ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = |Could not write file { file_name }.|.
     ENDIF.
   ENDMETHOD.
 ENDCLASS.
@@ -785,7 +813,7 @@ CLASS lcl_search_service IMPLEMENTATION.
       lv_matched = abap_false.
       TRY.
           IF <ls_message>-key IS INITIAL OR <ls_message>-version IS INITIAL.
-            RAISE EXCEPTION NEW lcx_po( `No message key or logged payload location.` ).
+            "RAISE EXCEPTION TYPE lcx_po( `No message key or logged payload location.` ).
           ENDIF.
           DATA(lt_parts) = lcl_payload_parser=>parse(
             mo_gateway->get_payload( iv_key = <ls_message>-key iv_version = <ls_message>-version ) ).
@@ -871,18 +899,22 @@ CLASS lcl_report IMPLEMENTATION.
 
   METHOD f4_ico.
     TYPES: BEGIN OF ty_f4,
-             name TYPE c LENGTH 255,
+             id   TYPE zrh_pa_ed_ico_id,
+             name TYPE zrh_pa_ed_ico_name,
            END OF ty_f4.
     DATA lt_f4 TYPE STANDARD TABLE OF ty_f4 WITH DEFAULT KEY.
+
     TRY.
         DATA(lt_flows) = flows( ).
       CATCH lcx_po INTO DATA(lx_po).
         MESSAGE lx_po->get_text( ) TYPE 'S' DISPLAY LIKE 'E'.
         RETURN.
     ENDTRY.
-    lt_f4 = VALUE #( FOR ls_flow IN lt_flows ( name = ls_flow-name ) ).
+    lt_f4 = VALUE #( FOR ls_flow IN lt_flows ( id   = ls_flow-id
+                                               name = ls_flow-name ) ).
     SORT lt_f4 BY name.
     DELETE ADJACENT DUPLICATES FROM lt_f4 COMPARING name.
+
     CALL FUNCTION 'F4IF_INT_TABLE_VALUE_REQUEST'
       EXPORTING
         retfield    = 'NAME'
@@ -933,7 +965,7 @@ CLASS lcl_report IMPLEMENTATION.
     ENDIF.
 
     TRY.
-        DATA(lv_name) = condense( CONV string( p_ico ) ).
+        DATA(lv_name) = condense( p_ico ).
         DATA(lt_flows) = flows( ).
         LOOP AT lt_flows INTO DATA(ls_flow) WHERE name = lv_name.
           IF NOT line_exists( lt_ids[ table_line = ls_flow-id ] ).
@@ -941,9 +973,9 @@ CLASS lcl_report IMPLEMENTATION.
           ENDIF.
         ENDLOOP.
         IF lt_ids IS INITIAL.
-          RAISE EXCEPTION NEW lcx_po( |No integration flow named { lv_name }. Use the search help to pick an ICO.| ).
+          RAISE EXCEPTION TYPE lcx_po EXPORTING text = |No integration flow named { lv_name }. Use the search help to pick an ICO.|.
         ELSEIF lines( lt_ids ) > 1.
-          RAISE EXCEPTION NEW lcx_po( |Integration flow name { lv_name } is ambiguous in SAP PO.| ).
+          RAISE EXCEPTION TYPE lcx_po EXPORTING text = |Integration flow name { lv_name } is ambiguous in SAP PO.|.
         ENDIF.
 
         DATA(lo_service) = NEW lcl_search_service(
@@ -979,9 +1011,15 @@ CLASS lcl_report IMPLEMENTATION.
         cl_salv_table=>factory( IMPORTING r_salv_table = DATA(lo_alv)
                                 CHANGING  t_table      = lt_table ).
         lo_alv->get_columns( )->set_optimize( abap_true ).
+        lo_alv->get_columns( )->get_column( 'MESSAGE_KEY' )->set_medium_text( 'Message Key' ).
+        lo_alv->get_columns( )->get_column( 'REFERENCE_ID' )->set_medium_text( 'Reference Id' ).
+        lo_alv->get_columns( )->get_column( 'MESSAGE_ID' )->set_medium_text( 'Message Id' ).
+        lo_alv->get_columns( )->get_column( 'START_TIME' )->set_medium_text( 'Start Time' ).
+        lo_alv->get_columns( )->get_column( 'FILE_NAME' )->set_medium_text( 'File Name' ).
+        lo_alv->get_columns( )->get_column( 'STATUS' )->set_medium_text( 'Status' ).
         lo_alv->get_functions( )->set_all( abap_true ).
         lo_alv->display( ).
-      CATCH cx_salv_msg.
+      CATCH: cx_salv_msg, cx_salv_not_found.
         MESSAGE 'The result list could not be displayed.' TYPE 'S' DISPLAY LIKE 'E'.
     ENDTRY.
   ENDMETHOD.
@@ -1037,7 +1075,7 @@ CLASS ltd_gateway IMPLEMENTATION.
   METHOD lif_po_gateway~get_payload.
     ASSIGN mt_payloads[ key = iv_key ] TO FIELD-SYMBOL(<ls_payload>).
     IF sy-subrc <> 0.
-      RAISE EXCEPTION NEW lcx_po( `simulated failure` ).
+      RAISE EXCEPTION TYPE lcx_po EXPORTING text = `simulated failure`.
     ENDIF.
     payload = <ls_payload>-content.
   ENDMETHOD.
@@ -1142,7 +1180,7 @@ CLASS ltc_service DEFINITION FINAL FOR TESTING RISK LEVEL HARMLESS DURATION SHOR
       EXPORTING es_summary TYPE ty_summary
       RAISING   lcx_po.
     METHODS only_matches_are_saved FOR TESTING RAISING lcx_po.
-    METHODS blank_text_saves_all_and_errors_continue FOR TESTING RAISING lcx_po.
+    METHODS blank_text_saves_all_and_err FOR TESTING RAISING lcx_po.
 ENDCLASS.
 
 CLASS ltc_service IMPLEMENTATION.
@@ -1176,7 +1214,7 @@ CLASS ltc_service IMPLEMENTATION.
                                         exp = VALUE string_table( ( `MsgRA_ICO_20261117_090507.xml` ) ) ).
   ENDMETHOD.
 
-  METHOD blank_text_saves_all_and_errors_continue.
+  METHOD blank_text_saves_all_and_err.
     run( EXPORTING iv_text = `` IMPORTING es_summary = DATA(ls_summary) ).
     cl_abap_unit_assert=>assert_equals( act = ls_summary-saved exp = 2 ).
     cl_abap_unit_assert=>assert_equals( act = ls_summary-errors exp = 1 ).
